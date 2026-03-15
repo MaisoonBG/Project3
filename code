@@ -1,0 +1,245 @@
+#include <Arduino.h>
+#include <ESP32Servo.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+/* ======================= OLED ======================= */
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+/* ======================= Motors ======================= */
+#define ENA 25
+#define IN1 5
+#define IN2 18
+#define ENB 26
+#define IN3 19
+#define IN4 13
+
+/* ======================= Servos ======================= */
+#define FRONT_SERVO_PIN 27
+#define BACK_SERVO_PIN 23
+#define SERVO_CENTER 90
+#define SERVO_RIGHT 0
+#define SERVO_LEFT 180
+
+/* ======================= Ultrasonics ======================= */
+#define FRONT_TRIG 32
+#define FRONT_ECHO 33
+#define BACK_TRIG 14
+#define BACK_ECHO 15
+
+/* ======================= LED & Buzzer ======================= */
+#define LED_PIN 12
+#define BUZZER_PIN 4
+
+/* ======================= Parameters ======================= */
+#define OBSTACLE_DIST 40
+#define ESCAPE_BACK_DELAY 100
+#define MOTOR_SPEED 180
+#define TURN_SPEED 220
+#define SERVO_MOVE_DELAY 100
+#define SCAN_DELAY_MS 150
+#define TURN_DISPLAY_MS 1200
+#define TURN_DURATION_MS 750   // pivot turn duration
+
+Servo frontServo;
+Servo backServo;
+
+/* ======================= System ======================= */
+enum ControlSystem { FRONT_SYSTEM, BACK_SYSTEM };
+ControlSystem activeSystem = FRONT_SYSTEM;
+
+enum ScanState { IDLE, SCAN_RIGHT, RETURN_FROM_RIGHT, SCAN_LEFT, DECIDE };
+ScanState scanState = IDLE;
+
+unsigned long scanTimer;
+
+/* ======================= Distances ======================= */
+float frontDist, rightDist, leftDist;
+float backDist, backRightDist, backLeftDist;
+
+/* ======================= OLED / Turn Display ======================= */
+unsigned long turnDisplayTimer = 0;
+String turnDirection = ""; // "LEFT" or "RIGHT"
+
+void updateOLED(String status)
+{
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setTextColor(WHITE);
+
+  display.setCursor(0, 0);
+  display.println((activeSystem == FRONT_SYSTEM) ? "FRONT" : "BACK");
+
+  display.setCursor(0, 28);
+  display.println(status);
+
+  display.display();
+}
+
+/* ======================= Ultrasonic ======================= */
+float readUltrasonic(uint8_t trigPin, uint8_t echoPin)
+{
+  digitalWrite(trigPin, LOW); delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH); delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+
+  long t = pulseIn(echoPin, HIGH, 30000);
+  if (t == 0) return 400;
+  delay(5);
+  return t * 0.034 / 2.0;
+}
+
+/* ======================= Motor Control ======================= */
+void setMotorSpeed(int speed)
+{
+  analogWrite(ENA, speed);
+  analogWrite(ENB, speed);
+}
+
+void stopMotors()
+{
+  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+}
+
+/* ======================= Movements ======================= */
+void forward() { digitalWrite(IN1,HIGH); digitalWrite(IN2,LOW); digitalWrite(IN3,HIGH); digitalWrite(IN4,LOW); setMotorSpeed(MOTOR_SPEED);}
+void backward(){ digitalWrite(IN1,LOW); digitalWrite(IN2,HIGH); digitalWrite(IN3,LOW); digitalWrite(IN4,HIGH); setMotorSpeed(MOTOR_SPEED);}
+
+/* ======================= SHARP PIVOT TURNING ======================= */
+void turnRight(){ 
+  digitalWrite(IN1,HIGH); digitalWrite(IN2,LOW); 
+  digitalWrite(IN3,LOW); digitalWrite(IN4,HIGH); 
+  setMotorSpeed(TURN_SPEED); 
+  delay(TURN_DURATION_MS); stopMotors();
+}
+
+void turnLeft(){ 
+  digitalWrite(IN1,LOW); digitalWrite(IN2,HIGH); 
+  digitalWrite(IN3,HIGH); digitalWrite(IN4,LOW); 
+  setMotorSpeed(TURN_SPEED); 
+  delay(TURN_DURATION_MS); stopMotors();
+}
+
+void backRight(){ 
+  digitalWrite(IN1,LOW); digitalWrite(IN2,HIGH); 
+  digitalWrite(IN3,HIGH); digitalWrite(IN4,LOW); 
+  setMotorSpeed(TURN_SPEED); 
+  delay(TURN_DURATION_MS); stopMotors();
+}
+
+void backLeft(){ 
+  digitalWrite(IN1,HIGH); digitalWrite(IN2,LOW); 
+  digitalWrite(IN3,LOW); digitalWrite(IN4,HIGH); 
+  setMotorSpeed(TURN_SPEED); 
+  delay(TURN_DURATION_MS); stopMotors();
+}
+
+/* ======================= Alerts ======================= */
+void obstacleAlert(){ digitalWrite(LED_PIN,HIGH); digitalWrite(BUZZER_PIN,HIGH); delay(50); digitalWrite(LED_PIN,LOW); digitalWrite(BUZZER_PIN,LOW);}
+
+/* ======================= Servo Control ======================= */
+void moveFrontServoTo(int angle){ frontServo.write(angle); delay(SERVO_MOVE_DELAY); }
+void moveBackServoTo(int angle){ backServo.write(angle); delay(SERVO_MOVE_DELAY); }
+void centerServos(){ moveFrontServoTo(SERVO_CENTER); moveBackServoTo(SERVO_CENTER); }
+
+/* ======================= System Switching ======================= */
+void switchToFrontSystem(){ activeSystem = FRONT_SYSTEM; scanState = IDLE; centerServos();}
+void switchToBackSystem(){ activeSystem = BACK_SYSTEM; scanState = IDLE; centerServos();}
+
+/* ======================= Setup ======================= */
+void setup()
+{
+  Wire.begin(); // SDA=21, SCL=22
+  if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) while(true);
+  updateOLED("BOOT"); delay(1000);
+
+  pinMode(ENA, OUTPUT); pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(ENB, OUTPUT); pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  pinMode(FRONT_TRIG, OUTPUT); pinMode(FRONT_ECHO, INPUT);
+  pinMode(BACK_TRIG, OUTPUT); pinMode(BACK_ECHO, INPUT);
+  pinMode(LED_PIN, OUTPUT); pinMode(BUZZER_PIN, OUTPUT);
+
+  frontServo.attach(FRONT_SERVO_PIN);
+  backServo.attach(BACK_SERVO_PIN);
+
+  centerServos(); stopMotors();
+  updateOLED("READY");
+}
+
+/* ======================= Loop ======================= */
+void loop()
+{
+  if(millis() < turnDisplayTimer){
+    updateOLED(turnDirection);
+  } else {
+    (activeSystem == FRONT_SYSTEM) ? frontController() : backController();
+  }
+}
+
+/* ======================= FRONT CONTROLLER ======================= */
+void frontController()
+{
+  frontDist = readUltrasonic(FRONT_TRIG, FRONT_ECHO);
+  switch(scanState)
+  {
+    case IDLE:
+      if(frontDist >= OBSTACLE_DIST){ forward(); updateOLED("MOVING"); }
+      else{ stopMotors(); obstacleAlert(); moveFrontServoTo(SERVO_RIGHT); scanTimer = millis(); scanState=SCAN_RIGHT; }
+      break;
+
+    case SCAN_RIGHT:
+      rightDist = readUltrasonic(FRONT_TRIG, FRONT_ECHO); updateOLED(String(int(rightDist))+" cm: SCANNING");
+      if(millis()-scanTimer>SCAN_DELAY_MS){ moveFrontServoTo(SERVO_CENTER); scanState=RETURN_FROM_RIGHT; } break;
+
+    case RETURN_FROM_RIGHT:
+      moveFrontServoTo(SERVO_LEFT); scanTimer=millis(); scanState=SCAN_LEFT; break;
+
+    case SCAN_LEFT:
+      leftDist = readUltrasonic(FRONT_TRIG, FRONT_ECHO); updateOLED(String(int(leftDist))+" cm: SCANNING");
+      if(millis()-scanTimer>SCAN_DELAY_MS){ moveFrontServoTo(SERVO_CENTER); scanState=DECIDE; } break;
+
+    case DECIDE:
+      if(frontDist<OBSTACLE_DIST && rightDist<OBSTACLE_DIST && leftDist<OBSTACLE_DIST){ switchToBackSystem(); }
+      else{
+        backward(); delay(ESCAPE_BACK_DELAY); stopMotors();
+        if(rightDist>leftDist){ turnRight(); turnDirection="RIGHT"; } else { turnLeft(); turnDirection="LEFT"; }
+        turnDisplayTimer = millis()+TURN_DISPLAY_MS;
+      } scanState=IDLE; break;
+  }
+}
+
+/* ======================= BACK CONTROLLER ======================= */
+void backController()
+{
+  backDist = readUltrasonic(BACK_TRIG, BACK_ECHO);
+  switch(scanState)
+  {
+    case IDLE:
+      if(backDist>=OBSTACLE_DIST){ backward(); updateOLED("MOVING"); }
+      else{ stopMotors(); obstacleAlert(); moveBackServoTo(SERVO_RIGHT); scanTimer=millis(); scanState=SCAN_RIGHT; }
+      break;
+
+    case SCAN_RIGHT:
+      backRightDist = readUltrasonic(BACK_TRIG, BACK_ECHO); updateOLED(String(int(backRightDist))+" cm: SCANNING");
+      if(millis()-scanTimer>SCAN_DELAY_MS){ moveBackServoTo(SERVO_CENTER); scanState=RETURN_FROM_RIGHT; } break;
+
+    case RETURN_FROM_RIGHT:
+      moveBackServoTo(SERVO_LEFT); scanTimer=millis(); scanState=SCAN_LEFT; break;
+
+    case SCAN_LEFT:
+      backLeftDist = readUltrasonic(BACK_TRIG, BACK_ECHO); updateOLED(String(int(backLeftDist))+" cm: SCANNING");
+      if(millis()-scanTimer>SCAN_DELAY_MS){ moveBackServoTo(SERVO_CENTER); scanState=DECIDE; } break;
+
+    case DECIDE:
+      if(backDist<OBSTACLE_DIST && backRightDist<OBSTACLE_DIST && backLeftDist<OBSTACLE_DIST){ switchToFrontSystem(); }
+      else{
+        forward(); delay(ESCAPE_BACK_DELAY); stopMotors();
+        if(backRightDist>backLeftDist){ backRight(); turnDirection="RIGHT"; } else { backLeft(); turnDirection="LEFT"; }
+        turnDisplayTimer=millis()+TURN_DISPLAY_MS;
+      } scanState=IDLE; break;
+  }
+}
